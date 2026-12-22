@@ -2,7 +2,7 @@ from datetime import date
 from dataclasses import replace
 import unittest
 
-from Machine_Learning.historical_builds import Build, BuildLibrary, HistoricalBuild, TeammateBuildSupport
+from Machine_Learning.historical_builds import Build, BuildLibrary, BuildLock, HistoricalBuild, TeammateBuildSupport
 from Machine_Learning.recommender_baseline import Pokemon, Roster
 
 
@@ -44,6 +44,18 @@ class BuildAssignmentTests(unittest.TestCase):
         library = BuildLibrary(HistoricalBuild(10, build) for build in [first, duplicate_item, *rest])
         with self.assertRaisesRegex(ValueError, "Item Clause"):
             library.assign(self.roster)
+
+    def test_assignment_preserves_item_and_move_locks_on_intact_sets(self):
+        first, *rest = self.options
+        locked_set = replace(first, item="locked-item", moves=("a", "b", "c", "locked-move"))
+        rows = [HistoricalBuild(1, first), HistoricalBuild(2, first), HistoricalBuild(3, locked_set)]
+        library = BuildLibrary(rows + [HistoricalBuild(4, build) for build in rest])
+        lock = BuildLock(item="locked-item", moves=frozenset({"b", "locked-move"}))
+
+        self.assertEqual(library.assign(self.roster)[0].build, first)
+        self.assertEqual(library.assign(self.roster, locks={first.pokemon.form_id: lock})[0].build, locked_set)
+        with self.assertRaisesRegex(ValueError, "matching the build locks"):
+            library.assign(self.roster, locks={first.pokemon.form_id: BuildLock(item="unknown")})
 
     def test_keeps_crowned_form_item_and_requires_four_distinct_moves(self):
         crowned = Pokemon(7, 889, "zamazenta-crowned")

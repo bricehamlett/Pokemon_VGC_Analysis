@@ -54,6 +54,15 @@ class BuildOption:
     example_team_id: int
 
 
+@dataclass(frozen=True)
+class BuildLock:
+    item: str | None = None
+    moves: frozenset[str] = frozenset()
+
+    def matches(self, build):
+        return (self.item is None or self.item == build.item) and self.moves.issubset(build.moves)
+
+
 def load_builds(event_ids):
     """Read complete observations, scoped to explicit tournament IDs."""
     event_ids = sorted(set(event_ids))
@@ -91,21 +100,25 @@ class BuildLibrary:
                 option.build.tera_type, option.build.moves,
             ))
 
-    def options_for(self, pokemon):
-        return self.by_form.get(pokemon.form_id, ())
+    def options_for(self, pokemon, lock=None):
+        options = self.by_form.get(pokemon.form_id, ())
+        return options if lock is None else [option for option in options if lock.matches(option.build)]
 
-    def assign(self, roster, *, context_support=None):
+    def assign(self, roster, *, context_support=None, locks=None):
         """Maximize support for intact sets while assigning each item at most once."""
         if len(roster) != TEAM_SIZE or len({pokemon.species_id for pokemon in roster}) != TEAM_SIZE:
             raise ValueError("Provide a roster of six distinct Pokémon species.")
-        missing = [pokemon.name for pokemon in roster if not self.options_for(pokemon)]
+        locks = {} if locks is None else locks
+        options_by_slot = [self.options_for(pokemon, locks.get(pokemon.form_id)) for pokemon in roster]
+        missing = [pokemon.name for pokemon, options in zip(roster, options_by_slot) if not options]
         if missing:
-            raise ValueError("No complete historical build for: " + ", ".join(missing))
+            detail = " matching the build locks" if locks else ""
+            raise ValueError(f"No complete historical build{detail} for: " + ", ".join(missing))
 
         context_support = {} if context_support is None else context_support
         by_item = defaultdict(dict)
-        for slot, pokemon in enumerate(roster):
-            for option in self.options_for(pokemon):
+        for slot, options in enumerate(options_by_slot):
+            for option in options:
                 score = log(option.observations + context_support.get(option.build, 0.0))
                 # Keep the best intact set for each slot/item pair before enforcing Item Clause.
                 slot_options = by_item[option.build.item]

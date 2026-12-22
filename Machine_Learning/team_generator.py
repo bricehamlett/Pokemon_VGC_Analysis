@@ -68,10 +68,11 @@ class TeamGenerator:
                 catalog = [Pokemon(*row) for row in cursor]
         return cls(baselines, catalog, load_eligible_forms(), ranker=ranker)
 
-    def resolve_locked(self, names):
+    def resolve_locked(self, names, *, allow_complete=False):
         """Resolve form names and check the constraints for a starting roster."""
-        if len(names) >= TEAM_SIZE:
-            raise ValueError("Supply zero to five Pokémon to lock.")
+        limit = TEAM_SIZE if allow_complete else TEAM_SIZE - 1
+        if len(names) > limit:
+            raise ValueError("Supply at most six Pokémon." if allow_complete else "Supply zero to five Pokémon to lock.")
 
         locked = []
         for name in names:
