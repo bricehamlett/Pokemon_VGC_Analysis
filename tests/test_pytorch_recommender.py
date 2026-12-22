@@ -1,6 +1,8 @@
+from collections import Counter
 from datetime import date
 from importlib.util import find_spec
 import unittest
+from unittest.mock import patch
 
 from Machine_Learning.recommender_baseline import CompletionBaselines, Pokemon, Roster
 
@@ -44,6 +46,15 @@ class NeuralCompletionTests(unittest.TestCase):
         self.assertTrue(all(example.target not in example.visible for example in examples))
         self.assertEqual(examples, make_examples(self.rosters, seed=42))
 
+    def test_training_mix_changes_counts_and_samples_distinct_masks(self):
+        examples = make_examples(self.rosters, seed=42, examples_per_size=(1, 3, 3, 1, 1, 2))
+        self.assertEqual(
+            Counter(len(example.visible) for example in examples),
+            {0: 2, 1: 6, 2: 6, 3: 2, 4: 2, 5: 4},
+        )
+        self.assertEqual(len(examples), len({(frozenset(e.visible), e.target) for e in examples}))
+        self.assertTrue(all(e.target not in e.visible for e in examples))
+
     def test_permutation_invariance_and_masks_with_unseen_alternate_form(self):
         model = MaskedTeamModel(len(self.vocabulary.forms))
         inputs = (self.miraidon, self.indeedee_male, self.kyogre)
@@ -68,3 +79,28 @@ class NeuralCompletionTests(unittest.TestCase):
         five_visible = [row for row in scores if row["event"] == "All" and row["visible"] == 5]
         self.assertEqual({row["method"] for row in five_visible}, {"Co-occurrence", "PyTorch"})
         self.assertTrue(all(row["unseen"] == 1 and row["examples"] == 6 for row in five_visible))
+
+        with_popularity = compare_models(neural, self.baselines, evaluation, include_popularity=True)
+        popularity = next(
+            row for row in with_popularity
+            if row["method"] == "Popularity" and row["event"] == "All" and row["visible"] == 5
+        )
+        self.assertEqual((popularity["examples"], popularity["unseen"]), (6, 1))
+
+    def test_macro_checkpoint_weights_sizes_equally_and_stops_on_plateau(self):
+        examples = make_examples(self.rosters, seed=42)
+
+        def only_first_size_hits(model, dataset):
+            for visible, _, target in zip(*dataset.tensors):
+                yield [] if visible.any() else [target.item()]
+
+        with patch(
+            "Machine_Learning.pytorch_recommender.predicted_orders", side_effect=only_first_size_hits
+        ):
+            model, history = train_model(
+                examples, examples, self.vocabulary, epochs=5, embedding_dim=16,
+                learning_rate=0.0015, checkpoint="mean_by_size", patience=1,
+            )
+        self.assertEqual(model.embedding.embedding_dim, 16)
+        self.assertEqual(len(history), 2)
+        self.assertAlmostEqual(history[0]["validation_hit_at_5"], 1 / 6)

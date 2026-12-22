@@ -3,6 +3,8 @@
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
+from itertools import combinations
+from math import comb
 from random import Random
 
 import torch
@@ -27,21 +29,38 @@ class CompletionExample:
     target: Pokemon
 
 
-def make_examples(rosters, seed):
+def make_examples(rosters, seed, *, examples_per_size=None):
     """Cover starts of size zero through five after the tournaments are split."""
+    if examples_per_size is not None and (
+        len(examples_per_size) != TEAM_SIZE
+        or any(
+            not 1 <= count <= TEAM_SIZE * comb(TEAM_SIZE - 1, size)
+            for size, count in enumerate(examples_per_size)
+        )
+    ):
+        raise ValueError("Provide six example counts within the number of distinct masks per size.")
+
     rng = Random(seed)
+    mix_rng = Random(seed)
     examples = []
     for roster in rosters:
-        # One shuffled target for each smaller start, plus all six leave-one-out examples.
         shuffled = rng.sample(roster.pokemon, TEAM_SIZE)
-        examples.extend(
-            CompletionExample(roster.event_id, tuple(shuffled[:size]), shuffled[size])
-            for size in range(TEAM_SIZE - 1)
-        )
-        examples.extend(
-            CompletionExample(roster.event_id, visible, target)
-            for visible, target in leave_one_out(roster)
-        )
+        for size, count in enumerate(examples_per_size or (1, 1, 1, 1, 1, 6)):
+            if size == TEAM_SIZE - 1 and count == TEAM_SIZE:
+                selected = leave_one_out(roster)
+            elif count == 1:
+                selected = [(tuple(shuffled[:size]), shuffled[size])]
+            else:
+                # Sample distinct (visible subset, hidden target) pairs without replacement.
+                choices = [
+                    (visible, target)
+                    for target in roster.pokemon
+                    for visible in combinations((p for p in roster.pokemon if p != target), size)
+                ]
+                selected = mix_rng.sample(choices, count)
+            examples.extend(
+                CompletionExample(roster.event_id, visible, target) for visible, target in selected
+            )
     return examples
 
 
@@ -111,21 +130,34 @@ def predicted_orders(model, dataset, batch_size=256):
             yield order[mask[order]].tolist()
 
 
-def train_model(train_examples, validation_examples, vocabulary, *, epochs=20, seed=42):
-    """Select the checkpoint by validation Hit@5 for five visible Pokémon."""
-    if epochs < 1:
-        raise ValueError("Train for at least one epoch.")
+def train_model(
+    train_examples, validation_examples, vocabulary, *, epochs=20, seed=42,
+    embedding_dim=32, learning_rate=0.003, checkpoint="five_visible", patience=None,
+):
+    """Keep the best validation checkpoint and optionally stop after a plateau."""
+    if epochs < 1 or embedding_dim < 1 or learning_rate <= 0:
+        raise ValueError("Epochs, embedding size, and learning rate must be positive.")
+    if patience is not None and patience < 1:
+        raise ValueError("Early-stopping patience must be positive.")
+    if checkpoint not in ("five_visible", "mean_by_size"):
+        raise ValueError("Checkpoint must use five visible Pokémon or the mean by starting size.")
+
     torch.manual_seed(seed)
-    model = MaskedTeamModel(len(vocabulary.forms))
+    model = MaskedTeamModel(len(vocabulary.forms), embedding_dim=embedding_dim)
     train = vocabulary.tensor_dataset(train_examples, training=True)
-    validation = vocabulary.tensor_dataset(
-        [example for example in validation_examples if len(example.visible) == TEAM_SIZE - 1]
-    )
+    scored_examples = [
+        example for example in validation_examples
+        if checkpoint == "mean_by_size" or len(example.visible) == TEAM_SIZE - 1
+    ]
+    validation = vocabulary.tensor_dataset(scored_examples)
+    target_indices = validation.tensors[2].tolist()
+    validation_sizes = [len(example.visible) for example in scored_examples]
     loader = DataLoader(
         train, batch_size=256, shuffle=True, generator=torch.Generator().manual_seed(seed)
     )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.003)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
     best_hit_at_5 = -1.0
+    best_epoch = 0
     history = []
 
     for epoch in range(1, epochs + 1):
@@ -138,18 +170,19 @@ def train_model(train_examples, validation_examples, vocabulary, *, epochs=20, s
             optimizer.step()
             loss_sum += loss.item() * len(target)
 
-        target_indices = validation.tensors[2].tolist()
-        hits = sum(
-            target in order[:TOP_K]
-            for target, order in zip(target_indices, predicted_orders(model, validation))
-        )
-        hit_at_5 = hits / len(validation)
+        hits_by_size = defaultdict(list)
+        for size, target, order in zip(validation_sizes, target_indices, predicted_orders(model, validation)):
+            hits_by_size[size].append(target in order[:TOP_K])
+        hit_at_5 = sum(sum(hits) / len(hits) for hits in hits_by_size.values()) / len(hits_by_size)
         history.append({
             "epoch": epoch, "train_loss": loss_sum / len(train), "validation_hit_at_5": hit_at_5
         })
         if hit_at_5 > best_hit_at_5:
             best_hit_at_5 = hit_at_5
+            best_epoch = epoch
             best_state = deepcopy(model.state_dict())
+        if patience is not None and epoch - best_epoch >= patience:
+            break
 
     model.load_state_dict(best_state)
     return model.eval(), history
@@ -169,8 +202,8 @@ class NeuralRanker:
         return [self.vocabulary.forms[index] for index in order[mask[order]].tolist()]
 
 
-def compare_models(neural, baselines, examples):
-    """Evaluate both scorers with the same legality and unseen-target handling."""
+def compare_models(neural, baselines, examples, *, include_popularity=False):
+    """Evaluate scorers with the same legality and unseen-target handling."""
     vocabulary = neural.vocabulary
     dataset = vocabulary.tensor_dataset(examples)
     totals = defaultdict(CompletionMetrics)
@@ -179,10 +212,15 @@ def compare_models(neural, baselines, examples):
         baseline = eligible_additions(
             baselines.rank(visible, cooccurrence=True), visible, vocabulary.eligible_forms
         )
-        rankings = (
+        rankings = [
             ("Co-occurrence", baseline),
             ("PyTorch", [vocabulary.forms[index] for index in predicted]),
-        )
+        ]
+        if include_popularity:
+            rankings.append((
+                "Popularity",
+                eligible_additions(baselines.rank(visible), visible, vocabulary.eligible_forms),
+            ))
         for name, ranking in rankings:
             totals[example.event_id, len(visible), name].record(example.target, ranking, vocabulary.indices)
             totals["All", len(visible), name].record(example.target, ranking, vocabulary.indices)
