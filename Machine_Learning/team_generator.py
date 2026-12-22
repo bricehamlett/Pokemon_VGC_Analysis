@@ -33,21 +33,40 @@ def load_eligible_forms():
     )
 
 
+def eligible_additions(candidates, partial, eligible_forms, *, reserve_restricted_slots=False):
+    selected = {pokemon.species_id for pokemon in partial}
+    restricted = len(selected & RESTRICTED_SPECIES)
+    # If every remaining slot is reserved, the next pick must be restricted.
+    restricted_required = (
+        reserve_restricted_slots and TEAM_SIZE - len(partial) <= RESTRICTED_LIMIT - restricted
+    )
+    return [
+        pokemon for pokemon in candidates
+        if pokemon.name in eligible_forms and pokemon.species_id not in selected
+        and (restricted < RESTRICTED_LIMIT or pokemon.species_id not in RESTRICTED_SPECIES)
+        and (not restricted_required or pokemon.species_id in RESTRICTED_SPECIES)
+    ]
+
+
 class TeamGenerator:
-    def __init__(self, baselines, catalog, eligible_forms):
+    def __init__(self, baselines, catalog, eligible_forms, *, ranker=None):
         self.baselines = baselines
         self.catalog = {pokemon.name: pokemon for pokemon in catalog}
         self.eligible_forms = eligible_forms
+        self.ranker = ranker
 
     @classmethod
-    def from_database(cls):
-        train, _, _ = split_by_date(load_rosters("I"))
+    def from_database(cls, *, baselines=None, ranker=None):
+        if baselines is None:
+            train, _, _ = split_by_date(load_rosters("I"))
+            baselines = CompletionBaselines(train)
         with closing(get_connection()) as connection:
+            # A supplied scorer can come from a notebook that has already loaded the data.
             connection.set_session(readonly=True)
             with connection.cursor() as cursor:
                 cursor.execute("SELECT pk_id, poke_dex, pokemon_name FROM pokemon")
                 catalog = [Pokemon(*row) for row in cursor]
-        return cls(CompletionBaselines(train), catalog, load_eligible_forms())
+        return cls(baselines, catalog, load_eligible_forms(), ranker=ranker)
 
     def resolve_locked(self, names):
         """Resolve form names and check the constraints for a starting roster."""
@@ -64,22 +83,25 @@ class TeamGenerator:
             locked.append(pokemon)
         if len({pokemon.species_id for pokemon in locked}) != len(locked):
             raise ValueError("The starting roster contains duplicate species.")
-        if sum(pokemon.species_id in RESTRICTED_SPECIES for pokemon in locked) > RESTRICTED_LIMIT:
+        restricted = sum(pokemon.species_id in RESTRICTED_SPECIES for pokemon in locked)
+        if restricted > RESTRICTED_LIMIT:
             raise ValueError("Regulation I allows at most two restricted Pokémon.")
+        if TEAM_SIZE - len(locked) < RESTRICTED_LIMIT - restricted:
+            raise ValueError("The locked Pokémon leave too few open slots for two restricted Pokémon.")
         return locked
 
     def rank_additions(self, partial):
-        """Apply regulation eligibility to the baseline's ranked next picks."""
-        restricted = sum(pokemon.species_id in RESTRICTED_SPECIES for pokemon in partial)
-        # The baseline already excludes any species present in partial.
-        return [
-            pokemon for pokemon in self.baselines.rank(partial, cooccurrence=True)
-            if pokemon.name in self.eligible_forms
-            and (restricted < RESTRICTED_LIMIT or pokemon.species_id not in RESTRICTED_SPECIES)
-        ]
+        """Apply regulation eligibility to the scorer's ranked next picks."""
+        candidates = (
+            self.baselines.rank(partial, cooccurrence=True) if self.ranker is None
+            else self.ranker(partial)
+        )
+        return eligible_additions(
+            candidates, partial, self.eligible_forms, reserve_restricted_slots=True
+        )
 
     def generate(self, locked_names=(), *, count=5, seed=42):
-        """Return up to count unique rosters, preserving the supplied locks."""
+        """Return unique rosters with two restricted Pokémon, preserving locks."""
         if count < 1:
             raise ValueError("Request at least one team.")
         locked = self.resolve_locked(locked_names)
@@ -106,7 +128,7 @@ class TeamGenerator:
                         break
 
         if not teams:
-            raise ValueError("The baseline candidate pool cannot complete this roster.")
+            raise ValueError("The candidate pool cannot complete this roster with two restricted Pokémon.")
         return teams
 
 

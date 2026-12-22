@@ -49,8 +49,28 @@ class TeamGeneratorTests(unittest.TestCase):
                     self.assertEqual(team[:size], locked)
                     self.assertEqual(len(team), 6)
                     self.assertEqual(len({pokemon.species_id for pokemon in team}), 6)
-                    self.assertLessEqual(sum(p.species_id in RESTRICTED_SPECIES for p in team), 2)
+                    self.assertEqual(sum(p.species_id in RESTRICTED_SPECIES for p in team), 2)
                     self.assertNotIn(self.mew, team)
+
+    def test_reserves_last_two_slots_for_restricted_pokemon(self):
+        locked = self.support[:4]
+        teams = self.generator.generate([p.name for p in locked], count=3, seed=42)
+        self.assertEqual(len(teams), 3)
+        for team in teams:
+            self.assertEqual(team[:4], locked)
+            self.assertTrue(all(p.species_id in RESTRICTED_SPECIES for p in team[4:]))
+
+    def test_fills_last_slot_with_the_required_kind_for_either_scorer(self):
+        for use_custom_ranker in (False, True):
+            with self.subTest(use_custom_ranker=use_custom_ranker):
+                if use_custom_ranker:
+                    self.generator.ranker = lambda partial: [*self.support, self.calyrex, self.kyogre]
+                one_restricted = (*self.support[:4], self.miraidon)
+                two_restricted = (*self.support[:3], self.miraidon, self.kyogre)
+                for locked, needs_restricted in ((one_restricted, True), (two_restricted, False)):
+                    team, = self.generator.generate([p.name for p in locked], count=1, seed=42)
+                    self.assertEqual(team[:5], locked)
+                    self.assertEqual(team[-1].species_id in RESTRICTED_SPECIES, needs_restricted)
 
     def test_rejects_bad_starting_rosters(self):
         cases = (
@@ -58,6 +78,7 @@ class TeamGeneratorTests(unittest.TestCase):
             (["mew"], "ineligible"),
             (["indeedee-female", "indeedee-male"], "duplicate species"),
             (["miraidon", "kyogre", "calyrex-ice"], "at most two"),
+            ([p.name for p in self.support[:5]], "too few open slots"),
             ([p.name for p in self.support], "zero to five"),
         )
         for locks, error in cases:
